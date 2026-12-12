@@ -132,3 +132,80 @@ fn observe(s: Session&, status: i64, line: const u8[:], changed: bool&) -> i64 {
     let rc = watch_changes(s.ns, line, s.live, changed);
     if rc == 410 { restart(s); } return rc;
 }
+
+// A WatchList is bound to one resource type and namespace. Empty namespace
+// denotes cluster-scoped objects. Readers see the old image until the end marker.
+struct WatchList {
+    ns:   u8[..63], api: u8[..253], kind: u8[..128],
+    live: Snapshot = Snapshot { .. }, pending: Snapshot = Snapshot { .. }, synced: bool = false,
+}
+fn reset_stream(w: WatchList&) {
+    w.pending = Snapshot { .. }; w.synced = false;
+}
+fn initial_query() -> const u8[:] {
+    return "?watch=true&allowWatchBookmarks=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan";
+}
+fn ingest(w: WatchList&, line: const u8[:]) -> i64 {
+    if line.len > 1048576 || !token(w.api, 253) || !token(w.kind, 128) || (w.ns.len > 0 && !token(w.ns, 63)) { return -1; }
+    var p = cloud_watch_val::Pool { .. }; let root, err = cloud_watch_val::parse_json(p, line);
+    if root < 0 || err.len != 0 { return -1; }
+    let op = cloud_watch_val::obj_get_str(p, root, "type");
+    let obj = cloud_watch_val::obj_get(p, root, "object");
+    if op == "ERROR" {
+        let code = cloud_watch_val::obj_get_int(p, obj, "code", 0);
+        if code == 410 { reset_stream(w); }
+        return if code >= 400 && code <= 599 { code } else { -1 };
+    }
+    if cloud_watch_val::obj_get_str(p, obj, "kind") != w.kind[..] || cloud_watch_val::obj_get_str(p, obj, "apiVersion") != w.api[..] { return -2; }
+    let m = cloud_watch_val::obj_get(p, obj, "metadata");
+    let rv = cloud_watch_val::obj_get_str(p, m, "resourceVersion");
+    if !token(rv, 255) { return -1; }
+    if op == "BOOKMARK" {
+        if cloud_watch_val::obj_has(p, m, "namespace") && (w.ns.len == 0 || cloud_watch_val::obj_get_str(p, m, "namespace") != w.ns[..]) { return -2; }
+        let annotations = cloud_watch_val::obj_get(p, m, "annotations");
+        let end = cloud_watch_val::obj_get_str(p, annotations, "k8s.io/initial-events-end") == "true";
+        if w.synced == end { return -6; }
+        if end { w.live = w.pending; w.pending = Snapshot { .. }; w.synced = true; }
+        w.live.scope = w.ns; w.live.version = rv; return 0;
+    }
+    if op != "ADDED" && op != "MODIFIED" && op != "DELETED" { return -1; }
+    if !w.synced && op != "ADDED" { return -6; }
+    let name = cloud_watch_val::obj_get_str(p, m, "name"); let uid = cloud_watch_val::obj_get_str(p, m, "uid");
+    if !token(name, 253) || !token(uid, 128) { return -1; }
+    if cloud_watch_val::obj_get_str(p, m, "namespace") != w.ns[..] || (w.ns.len == 0 && cloud_watch_val::obj_has(p, m, "namespace")) { return -2; }
+    if w.synced { return apply_record(w.live, w.ns, op, name, uid, rv); }
+    return apply_record(w.pending, w.ns, op, name, uid, rv);
+}
+fn apply_record(s: Snapshot&, ns: const u8[:], op: const u8[:], name: const u8[:], uid: const u8[:], rv: const u8[:]) -> i64 {
+    if s.count < 0 || s.count > 64 || ns.len > 63 || !token(name, 253) || !token(uid, 128) || !token(rv, 255) { return -1; }
+    if s.scope[..] != ns && (s.count != 0 || s.scope.len != 0) { return -2; }
+    var slot = s.count;
+    for i in s.count {
+        if s.items[i].name[..] == name {
+            if op == "ADDED" || s.items[i].uid[..] != uid { return -2; }
+            slot = i;
+        } else if s.items[i].uid[..] == uid { return -2; }
+    }
+    if op == "ADDED" {
+        if slot == 64 { return -3; }
+        s.count += 1;
+    } else if op == "DELETED" || op == "MODIFIED" {
+        if slot == s.count { return -2; }
+    } else { return -1; }
+    if op == "DELETED" {
+        s.count -= 1; s.items[slot] = s.items[s.count]; s.items[s.count] = Resource { .. };
+    } else { s.items[slot] = Resource { name, uid, rv }; }
+    s.version = rv; s.scope = ns; return 0;
+}
+// A validated event is staged for the caller's transport. Discard the stream
+// after transport failure. This routine does not acknowledge remote delivery.
+fn emit(w: WatchList&, op: const u8[:], object: const u8[:], out: u8[>..]&) -> i64 {
+    if op != "ADDED" && op != "MODIFIED" && op != "DELETED" && op != "BOOKMARK" { return -1; }
+    if object.len > 1048576 || contains(object, 10) || contains(object, 13) { return -1; }
+    var p = cloud_watch_val::Pool { .. }; let root, err = cloud_watch_val::parse_json(p, object);
+    if root < 0 || err.len > 0 || p.vals[root].kind != cloud_watch_val::KIND_OBJ { return -1; }
+    let line = str("{\"type\":\"", op, "\",\"object\":", object, "}\n");
+    let rc = ingest(w, line);
+    if rc == 0 { out.append(line); }
+    return rc;
+}
