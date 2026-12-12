@@ -735,7 +735,8 @@ fn json_parse_str_span(p: Pool&, text: const u8[:], st: JsonState&) -> Str, bool
     return Str { .. }, false;
 }
 
-recursive fn json_parse_val(p: Pool&, text: const u8[:], st: JsonState&) -> i64 {
+recursive fn json_parse_val(p: Pool&, text: const u8[:], st: JsonState&, depth:i64=0) -> i64 {
+    if depth>64{return json_set_err(p,st,"nesting limit");}
     st.pos = json_skip_ws(text, st.pos);
     if st.pos >= text.len { return json_set_err(p, st, "unexpected end of json"); }
     let c = text[st.pos];
@@ -761,8 +762,9 @@ recursive fn json_parse_val(p: Pool&, text: const u8[:], st: JsonState&) -> i64 
                 return json_set_err(p, st, "expected ':'");
             }
             st.pos += 1;
-            let vid = json_parse_val(p, text, st);
+            let vid = json_parse_val(p, text, st, depth+1);
             if vid < 0 { return -1; }
+            if obj_has(p,obj,sget(p,ksp)){return json_set_err(p,st,"duplicate key");}
             obj_set_span(p, obj, ksp, vid);
             st.pos = json_skip_ws(text, st.pos);
             if st.pos >= text.len { return json_set_err(p, st, "unterminated object"); }
@@ -780,7 +782,7 @@ recursive fn json_parse_val(p: Pool&, text: const u8[:], st: JsonState&) -> i64 
             return arr;
         }
         loop {
-            let vid = json_parse_val(p, text, st);
+            let vid = json_parse_val(p, text, st, depth+1);
             if vid < 0 { return -1; }
             arr_push(p, arr, vid);
             st.pos = json_skip_ws(text, st.pos);
