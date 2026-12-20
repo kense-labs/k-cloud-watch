@@ -1,5 +1,6 @@
 import std;
 import cloud_watch from "..";
+import cloud_watch.internal.cloud_watch_val;
 import net;
 fn main() { relist(); streaming();
     let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
@@ -16,7 +17,15 @@ fn main() { relist(); streaming();
     assert(cloud_watch::read_event(fd, 20, "sys", buf, cache, changed) == -4);
     assert(net::write_all(peer, expired));
     assert(cloud_watch::read_event(fd, 1000, "sys", buf, cache, changed) == 410 && cache.count == 1 && cache.version[..] == "a:9");
-    assert(cloud_watch::watch_changes("other", mark, cache, changed) == -2 && cache.scope[..] == "sys"); print("E2E OK");
+    assert(cloud_watch::watch_changes("other", mark, cache, changed) == -2 && cache.scope[..] == "sys");
+    exercise_val_branches();
+    assert(cloud_watch::watch_changes("sys", "{\"type\":\"OTHER\",\"object\":{\"metadata\":{\"name\":\"x\",\"namespace\":\"sys\",\"uid\":\"u\",\"resourceVersion\":\"1\"}}}", cache, changed) == -1);
+    var ws = cloud_watch::Snapshot { scope: "sys", .. };
+    assert(cloud_watch::apply_record(ws, "sys", "ADDED", "n1", "u1", "1") == 0);
+    assert(cloud_watch::apply_record(ws, "sys", "DELETED", "missing", "u2", "2") == -2);
+    assert(cloud_watch::apply_record(ws, "sys", "BOGUS", "n1", "u1", "2") == -1);
+    assert(cloud_watch::apply_record(ws, "sys", "DELETED", "n1", "u1", "2") == 0 && ws.count == 0);
+    print("E2E OK");
 }
 fn list_page(rv: const u8[:], next: const u8[:], name: const u8[:], ns: const u8[:]) -> u8[>..] {
     return str("{\"apiVersion\":\"helm.cattle.io/v1\",\"kind\":\"HelmChartList\",\"metadata\":{\"resourceVersion\":\"", rv, "\",\"continue\":\"", next, "\"},\"items\":[{\"metadata\":{\"name\":\"", name, "\",\"uid\":\"u-", name, "\",\"namespace\":\"", ns, "\",\"resourceVersion\":\"opaque\"}}]}");
@@ -66,4 +75,22 @@ fn streaming() {
     assert(cloud_watch::emit(to, "ADDED", fresh, wire) == 0 && to.pending.count == 1 && to.live.count == 64);
     assert(cloud_watch::ingest(to, expired) == 410 && to.pending.count == 0 && to.live.count == 64);
     assert(cloud_watch::emit(to, "BOOKMARK", marker, wire) == 0 && to.synced && to.live.count == 0 && from.live.count == 64);
+}
+fn exercise_val_branches() {
+    var vp = cloud_watch_val::Pool { .. };
+    let rich = "{\"a\":null,\"b\":true,\"c\":false,\"d\":-7,\"e\":1.5,\"f\":1.0,\"g\":[],\"h\":[1,2],\"i\":{},\"s\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u00e9\\u4e2d\\uD83D\\uDE00\"}";
+    let rid, rerr = cloud_watch_val::parse_json(vp, rich);
+    assert(rid >= 0 && rerr.len == 0);
+    let bads = ["", "\"", "\"\\", "\"\\x\"", "\"\\u12\"", "\"\\uGGGG\"", "\"\x01\"", "{1}", "{\"a\"1}", "{\"a\":1", "{\"a\":1 2}", "{\"a\":@}", "[1", "[1 2]", "[@]", "-", "@", "1 2"];
+    for b in bads { let bid, berr = cloud_watch_val::parse_json(vp, b); assert(bid < 0 && berr.len > 0); }
+    let dup_id, dup_err = cloud_watch_val::parse_json(vp, "{\"a\":1,\"a\":2}"); assert(dup_id < 0 && dup_err.len > 0);
+    let ksp = cloud_watch_val::intern(vp, "a"); cloud_watch_val::obj_set_span(vp, rid, ksp, cloud_watch_val::new_int(vp, 9));
+    let empty_sp = cloud_watch_val::intern(vp, ""); assert(empty_sp.len == 0);
+    assert(cloud_watch_val::as_str(vp, rid).len == 0 && cloud_watch_val::as_str(vp, -1).len == 0);
+    let harr = cloud_watch_val::obj_get(vp, rid, "h");
+    assert(cloud_watch_val::arr_get(vp, harr, 1) >= 0 && cloud_watch_val::arr_get(vp, harr, 99) == -1 && cloud_watch_val::arr_get(vp, -1, 0) == -1);
+    assert(cloud_watch_val::obj_get(vp, -1, "a") == -1);
+    assert(cloud_watch_val::obj_get_int(vp, rid, "e", 0) == 1 && cloud_watch_val::obj_get_int(vp, rid, "b", 77) == 77);
+    let sid, serr = cloud_watch_val::parse_json(vp, "{\"n\":\"42\",\"bad\":\"x\"}"); assert(sid >= 0 && serr.len == 0);
+    assert(cloud_watch_val::obj_get_int(vp, sid, "n", 0) == 42 && cloud_watch_val::obj_get_int(vp, sid, "bad", 9) == 9);
 }
