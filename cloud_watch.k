@@ -5,11 +5,11 @@ import net;
 import os;
 struct Resource { name: u8[..253] = "", uid: u8[..128] = "", version: u8[..255] = "" }
 struct Snapshot { scope: u8[..63] = "", version: u8[..255] = "", items: Resource[64] = [Resource { .. }; 64], count: i64 = 0 }
-fn watch_diagnostic(rc: i64) -> const u8[:] {
+inline fn watch_diagnostic(rc: i64) -> const u8[:] {
     if rc == 0 { return "ok"; } if rc == 410 { return "resource expired, relist required"; } if rc > 0 { return "service refused"; }
     if rc == -6 { return "unexpected phase or continuation"; } if rc == -1 { return "invalid event or page"; } if rc == -2 { return "wrong namespace or stale identity"; } if rc == -3 { return "cache full"; } if rc == -4 { return "timeout"; } return "stream ended or failed";
 }
-fn token(s: const u8[:], cap: i64) -> bool {
+inline fn token(s: const u8[:], cap: i64) -> bool {
     if s.len == 0 || s.len > cap { return false; } for c in s { if c <= 32 || c == 127 { return false; } } return true;
 }
 // Feed events from a single, ordered stream. Resource versions are opaque.
@@ -64,7 +64,7 @@ struct Session {
     live: Snapshot   = Snapshot { .. }, draft: Snapshot = Snapshot { .. },
     next: u8[..2048] = "", pages: i64 = 0, watching: bool = false,
 }
-fn restart(s: Session&) {
+inline fn restart(s: Session&) {
     s.draft = Snapshot { .. }; s.next = ""; s.pages = 0; s.watching = false;
 }
 fn encode_query(text: const u8[:], out: u8[>..]&) {
@@ -139,10 +139,10 @@ struct WatchList {
     ns:   u8[..63], api: u8[..253], kind: u8[..128],
     live: Snapshot = Snapshot { .. }, pending: Snapshot = Snapshot { .. }, synced: bool = false,
 }
-fn reset_stream(w: WatchList&) {
+inline fn reset_stream(w: WatchList&) {
     w.pending = Snapshot { .. }; w.synced = false;
 }
-fn initial_query() -> const u8[:] {
+inline fn initial_query() -> const u8[:] {
     return "?watch=true&allowWatchBookmarks=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan";
 }
 fn ingest(w: WatchList&, line: const u8[:]) -> i64 {
